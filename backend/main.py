@@ -55,6 +55,9 @@ if __name__ == "__main__":
     print(f"PyTorch version: {torch.__version__}")
     print(f"Models directory: {settings.models_dir}")
     print(f"Fonts directory: {settings.fonts_base_dir}")
+    print(f"Mode: {settings.mode}")
+    if settings.mode in ("local", "both"):
+        print(f"Ollama: {settings.ollama_url}  model: {settings.local_model}")
     print()
     print("=" * 60)
     print(f"  GPU Acceleration: {'ENABLED' if device.type != 'cpu' else 'DISABLED'}")
@@ -68,7 +71,7 @@ if __name__ == "__main__":
 
     # Pre-warm models onto GPU/CPU so first request is fast
     print("Pre-loading ML models (this takes a few seconds)...")
-    warmup_results = warmup_models(settings.models_dir)
+    warmup_results = warmup_models(settings.models_dir, settings.mode)
     for model_name, ok in warmup_results.items():
         status = "OK" if ok else "SKIP"
         print(f"  {model_name}: {status}")

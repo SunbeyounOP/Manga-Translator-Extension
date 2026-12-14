@@ -109,6 +109,10 @@
     .slider-value { font-size: 11px; font-weight: 700; color: #60a5fa; min-width: 28px; text-align: right; }
     .slider { width: 100%; accent-color: #3b82f6; cursor: pointer; height: 4px; }
     .toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .color-controls { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+    .color-input { width: 40px; height: 28px; padding: 0; border: 1px solid rgba(148,163,184,0.3); border-radius: 6px; background: transparent; cursor: pointer; }
+    .color-input:disabled { opacity: 0.35; cursor: not-allowed; }
+    .color-auto { display: flex; align-items: center; gap: 4px; font-size: 12px; color: #94a3b8; cursor: pointer; }
     .toggle-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
     .toggle-title {
       font-size: 11px; font-weight: 700; color: #7a90b8;
@@ -160,6 +164,22 @@
     #popup-status { font-size: 11px; color: #6b7fa8; text-align: center; min-height: 16px; }
     #popup-status.err { color: #f87171; }
     #popup-status.ok { color: #4ade80; }
+    .mode-warning {
+      font-size: 11px; line-height: 1.4; color: #fbbf24;
+      background: rgba(120,80,0,0.18); border: 1px solid rgba(251,191,36,0.3);
+      border-radius: 8px; padding: 8px 10px;
+    }
+    .local-info { font-size: 11px; line-height: 1.45; color: #94a3b8; }
+    .local-info code, .status-hint code { color: #a0b8d8; overflow-wrap: anywhere; }
+    .status-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .status-list { display: grid; grid-template-columns: auto 1fr; gap: 5px 10px; font-size: 11px; }
+    .status-list dt { color: #6b7fa8; white-space: nowrap; }
+    .status-list dd { color: #dde6f5; overflow-wrap: anywhere; }
+    .status-list dd.ok { color: #4ade80; }
+    .status-list dd.err { color: #f87171; }
+    .status-list dd.warn { color: #fbbf24; }
+    .status-hint { font-size: 10px; color: #4a5e80; }
+    [hidden] { display: none !important; }
     .popup-footer { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 10px; color: #3a4f6a; }
   </style>
 </head>
@@ -180,6 +200,7 @@
     </div>
 
     <div id="tab-translate" class="tab-pane active">
+      <div class="mode-warning" data-mode-warning hidden></div>
       <div class="config-section">
         <div class="config-row">
           <div class="field">
@@ -200,6 +221,16 @@
             <input id="f-outside-text" type="checkbox" />
             <span class="toggle-slider"></span>
           </label>
+        </div>
+        <div class="toggle-row">
+          <div class="toggle-copy">
+            <div class="toggle-title" data-i18n="labelTextColor">Text color</div>
+            <div class="toggle-hint" data-i18n="hintTextColor">Auto matches the original text color</div>
+          </div>
+          <div class="color-controls">
+            <input id="f-text-color" class="color-input" type="color" value="#ffffff" />
+            <label class="color-auto"><input id="f-text-color-auto" type="checkbox" /> <span data-i18n="labelAuto">Auto</span></label>
+          </div>
         </div>
       </div>
       <div class="actions">
@@ -226,10 +257,19 @@
             <option value="Moonshot AI">Moonshot AI</option>
             <option value="OpenRouter">OpenRouter</option>
             <option value="OpenAI-Compatible">OpenAI-Compatible</option>
+            <option value="Local">Local (Ollama)</option>
           </select>
         </div>
 
-        <div class="llm-fields">
+        <div class="mode-warning" data-mode-warning hidden></div>
+
+        <div id="local-info" class="local-info" hidden>
+          <div data-i18n="hintLocalProvider">Runs on this computer: OCR + a translation model via Ollama.</div>
+          <div><span data-i18n="statusModel">Translation model</span>: <code id="local-model-name">-</code></div>
+        </div>
+
+
+        <div class="llm-fields" data-api-only>
           <div class="field">
             <label class="label" data-i18n="labelBaseUrl">Base URL</label>
             <input id="f-base-url" class="input" type="url" placeholder="https://api.openai.com/v1" />
@@ -251,12 +291,19 @@
           </div>
 
           <div class="field">
+            <label class="label"><span data-i18n="labelFallbackModels">Fallback models</span> <span style="font-weight:400;text-transform:none;color:#4a5e80" data-i18n="labelOptional">(optional)</span></label>
+            <input id="f-fallback-1" class="input" type="text" placeholder="Fallback model 1" data-i18n-placeholder="placeholderFallback1" />
+            <input id="f-fallback-2" class="input" type="text" placeholder="Fallback model 2" data-i18n-placeholder="placeholderFallback2" />
+            <div class="model-hint" data-i18n="hintFallbackModels">Same provider and API key. Used in order when the main model runs out of quota.</div>
+          </div>
+
+          <div class="field">
             <label class="label" data-i18n="labelApiKey">API Key</label>
             <input id="f-llm-apikey" class="input" type="password" placeholder="sk-..." data-i18n-placeholder="placeholderApiKey" />
           </div>
         </div>
 
-        <div class="llm-fields-row">
+        <div class="llm-fields-row" data-api-only>
           <div class="field slider-row">
             <div class="slider-label-row">
               <label class="label" data-i18n="labelTemperature">Temperature</label>
@@ -273,7 +320,7 @@
           </div>
         </div>
 
-        <div class="field slider-row">
+        <div class="field slider-row" data-api-only>
           <div class="slider-label-row">
             <label class="label" data-i18n="labelTopK">Top K</label>
             <span class="slider-value" id="val-topk">1</span>
@@ -281,7 +328,15 @@
           <input id="f-topk" class="slider" type="range" min="1" max="20" step="1" value="1" />
         </div>
 
-        <div class="toggle-row">
+        <div class="field" data-api-only>
+          <label class="label" data-i18n="labelReasoning">Reasoning</label>
+          <select id="f-reasoning" class="select">
+            <option value="fast" data-i18n="reasoningFast">Fast (minimal thinking)</option>
+            <option value="default" data-i18n="reasoningDefault">Provider default (slower)</option>
+          </select>
+        </div>
+
+        <div class="toggle-row" data-api-only>
           <label class="label" data-i18n="labelFullPageContext">Full Page Context</label>
           <label class="toggle">
             <input id="f-context" type="checkbox" checked />
@@ -289,7 +344,7 @@
           </label>
         </div>
 
-        <div class="field">
+        <div class="field" data-api-only>
           <label class="label"><span data-i18n="labelSpecialInstructions">Special Instructions</span> <span style="font-weight:400;text-transform:none;color:#4a5e80" data-i18n="labelOptional">(optional)</span></label>
           <textarea id="f-instructions" class="textarea" placeholder="e.g. Keep honorifics, use casual tone..." data-i18n-placeholder="placeholderInstructions"></textarea>
         </div>
@@ -311,6 +366,14 @@
           <label class="label" data-i18n="labelBackendUrl">Backend URL</label>
           <input id="f-backend" class="input" type="url" />
         </div>
+      </div>
+      <div class="config-section">
+        <div class="status-header">
+          <label class="label" data-i18n="labelServiceStatus">Service status</label>
+          <button id="btn-refresh-status" class="btn-fetch-models" data-i18n="btnRefresh">Refresh</button>
+        </div>
+        <dl id="service-status" class="status-list"></dl>
+        <div class="status-hint" data-i18n="hintStatusCommands">Terminal: ./start-backend.sh status | stop</div>
       </div>
       <div class="actions">
         <button id="btn-save-config" class="btn btn-primary" data-i18n="btnSave">Save</button>

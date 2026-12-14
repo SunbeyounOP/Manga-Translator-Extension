@@ -15,6 +15,15 @@ class Settings(BaseSettings):
     models_dir: Path = backend_dir / "models"
     fonts_base_dir: Path = backend_dir / "fonts"
 
+    # Which translation engines this backend serves (set by start-backend.sh):
+    #   "api"   cloud LLM providers only
+    #   "local" local engine only (OCR on this machine + Hy-MT3 via Ollama)
+    #   "both"  both
+    mode: str = "api"
+    ollama_url: str = "http://127.0.0.1:11434"
+    # Hy-MT3 1.8B (Tencent). Higher quality, ~4x slower: MT_LOCAL_MODEL=hf.co/tencent/Hy-MT3-7B-GGUF:Q4_K_M
+    local_model: str = "hf.co/tencent/Hy-MT3-1.8B-GGUF:Q8_0"
+
     # Backend-specific settings
     max_image_size_mb: int = 50
     request_timeout_seconds: int = 300

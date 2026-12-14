@@ -1,7 +1,9 @@
 """FastAPI translation endpoints."""
 import asyncio
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 from fastapi import APIRouter, HTTPException
 
@@ -15,15 +17,78 @@ from models.schemas import (
 )
 from pipeline.wrapper import (
     _build_config,
+    _get_device,
     image_to_base64_raw,
+    local_mode_enabled,
     translate_image_base64,
 )
 from config import settings
+from core.services import local_mt
 
 router = APIRouter(prefix="", tags=["translate"])
 
+BACKEND_VERSION = "1.0.0"
+
 # Thread pool for batch processing
 _executor = ThreadPoolExecutor(max_workers=4)
+
+# Runtime counters shown by /status.
+_STARTED_AT = time.time()
+_stats_lock = threading.Lock()
+_stats = {
+    "in_flight": 0,
+    "completed": 0,
+    "failed": 0,
+    "last_page_seconds": None,
+    "last_page_provider": None,
+    "last_page_at": None,
+    "last_error": None,
+    "last_error_at": None,
+}
+
+
+@contextmanager
+def _track_request(provider: str):
+    """Count a page translation for /status (in flight, timings, last error)."""
+    start = time.time()
+    with _stats_lock:
+        _stats["in_flight"] += 1
+    try:
+        yield
+    except Exception as e:
+        with _stats_lock:
+            _stats["failed"] += 1
+            _stats["last_error"] = f"[{provider}] {e}"
+            _stats["last_error_at"] = time.time()
+        raise
+    else:
+        with _stats_lock:
+            _stats["completed"] += 1
+            _stats["last_page_seconds"] = round(time.time() - start, 2)
+            _stats["last_page_provider"] = provider
+            _stats["last_page_at"] = time.time()
+    finally:
+        with _stats_lock:
+            _stats["in_flight"] -= 1
+
+
+def _available_providers() -> list[str]:
+    providers = []
+    if settings.mode in ("api", "both"):
+        providers += [
+            "Google",
+            "OpenAI",
+            "Anthropic",
+            "xAI",
+            "DeepSeek",
+            "Z.ai",
+            "Moonshot AI",
+            "OpenRouter",
+            "OpenAI-Compatible",
+        ]
+    if local_mode_enabled():
+        providers.append(local_mt.LOCAL_PROVIDER)
+    return providers
 
 
 def _build_bubble_info(bubbles: list[dict]) -> list:
@@ -53,35 +118,43 @@ async def translate_single(req: TranslateRequest) -> TranslateResponse:
     models_dir = settings.models_dir
     fonts_dir = settings.fonts_base_dir
 
-    config = _build_config(
-        input_language=req.input_language,
-        output_language=req.output_language,
-        provider=req.provider,
-        base_url=req.base_url,
-        model_name=req.model_name,
-        api_key=req.api_key,
-        temperature=req.temperature,
-        top_p=req.top_p,
-        top_k=req.top_k,
-        max_tokens=req.max_tokens,
-        translation_mode=req.translation_mode,
-        ocr_method=req.ocr_method,
-        reasoning_effort=req.reasoning_effort,
-        special_instructions=req.special_instructions,
-        font_dir=req.font_dir,
-        max_font_size=req.max_font_size,
-        min_font_size=req.min_font_size,
-        supersampling_factor=req.supersampling_factor,
-        send_full_page_context=req.send_full_page_context,
-        image_detail=req.image_detail,
-        outside_text_enabled=req.outside_text_enabled,
-        models_dir=models_dir,
-        fonts_base_dir=fonts_dir,
-    )
-
-    start = time.time()
     try:
-        result_image, bubbles, elapsed = await asyncio.to_thread(translate_image_base64, req.image, config)
+        config = _build_config(
+            input_language=req.input_language,
+            output_language=req.output_language,
+            provider=req.provider,
+            base_url=req.base_url,
+            model_name=req.model_name,
+            api_key=req.api_key,
+            temperature=req.temperature,
+            top_p=req.top_p,
+            top_k=req.top_k,
+            max_tokens=req.max_tokens,
+            translation_mode=req.translation_mode,
+            ocr_method=req.ocr_method,
+            reasoning_effort=req.reasoning_effort,
+            special_instructions=req.special_instructions,
+            font_dir=req.font_dir,
+            max_font_size=req.max_font_size,
+            min_font_size=req.min_font_size,
+            supersampling_factor=req.supersampling_factor,
+            send_full_page_context=req.send_full_page_context,
+            image_detail=req.image_detail,
+            outside_text_enabled=req.outside_text_enabled,
+            models_dir=models_dir,
+            fonts_base_dir=fonts_dir,
+            text_color=req.text_color,
+            fallback_models=req.fallback_models,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    def run():
+        with _track_request(req.provider):
+            return translate_image_base64(req.image, config)
+
+    try:
+        result_image, bubbles, elapsed = await asyncio.to_thread(run)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Translation failed: {e}")
 
@@ -134,7 +207,8 @@ def _translate_single_item(
             fonts_base_dir=fonts_dir,
         )
 
-        result_image, bubbles, _ = translate_image_base64(item.image, config)
+        with _track_request(req.provider):
+            result_image, bubbles, _ = translate_image_base64(item.image, config)
         translated_b64 = image_to_base64_raw(result_image)
         return TranslateBatchItemResponse(
             id=item.id,
@@ -189,28 +263,52 @@ async def health_check():
 
     return {
         "status": "ok",
-        "version": "1.0.0",
-        "backend_version": "1.0.0",
+        "version": BACKEND_VERSION,
+        "backend_version": BACKEND_VERSION,
+        "mode": settings.mode,
         "gpu_available": torch.cuda.is_available(),
-        "device": "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu",
+        "device": _get_device().type,
         "cuda_available": torch.cuda.is_available(),
     }
 
 
+@router.get("/status")
+async def service_status():
+    """What is running: mode, device, loaded models, Ollama, recent requests."""
+    from core.ml.model_manager import get_model_manager
+
+    mm = get_model_manager()
+    loaded_models = sorted(
+        getattr(key, "value", str(key)) for key in list(getattr(mm, "models", {}).keys())
+    )
+    with _stats_lock:
+        stats = dict(_stats)
+
+    status = {
+        "status": "ok",
+        "version": BACKEND_VERSION,
+        "mode": settings.mode,
+        "device": _get_device().type,
+        "uptime_seconds": round(time.time() - _STARTED_AT),
+        "providers": _available_providers(),
+        "loaded_models": loaded_models,
+        "requests": stats,
+        "ollama": None,
+    }
+    if local_mode_enabled():
+        status["ollama"] = await asyncio.to_thread(
+            local_mt.ollama_status, settings.ollama_url, settings.local_model
+        )
+    return status
+
+
 @router.get("/providers")
 async def list_providers():
-    """Return available LLM providers."""
+    """Return the LLM providers this backend's mode allows."""
+    providers = _available_providers()
     return {
-        "providers": [
-            "Google",
-            "OpenAI",
-            "Anthropic",
-            "xAI",
-            "DeepSeek",
-            "Z.ai",
-            "Moonshot AI",
-            "OpenRouter",
-            "OpenAI-Compatible",
-        ],
-        "default_provider": "Google",
+        "providers": providers,
+        "default_provider": providers[0] if providers else None,
+        "mode": settings.mode,
+        "local_model": settings.local_model if local_mode_enabled() else None,
     }

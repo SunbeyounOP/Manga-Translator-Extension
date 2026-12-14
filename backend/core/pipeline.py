@@ -956,6 +956,13 @@ def translate_and_render(
                 minimum=0.0,
                 maximum=24.0,
             )
+            # A user-chosen text color may not contrast with the bubble (e.g.
+            # white on white), so give it a contrasting outline.
+            override_outline_width = (
+                scale_scalar(2.0, processing_scale, minimum=1.0, maximum=24.0)
+                if config.rendering.text_color_override
+                else 0.0
+            )
             # Prepare images for Translation
             log_message("Preparing bubble images...", verbose=verbose)
 
@@ -1414,6 +1421,11 @@ def translate_and_render(
                         ):
                             should_hyphenate = False
 
+                        if config.rendering.text_color_override:
+                            text_color_rgb = tuple(
+                                config.rendering.text_color_override
+                            )
+
                         render_config = RenderingConfig(
                             min_font_size=min_font,
                             max_font_size=max_font,
@@ -1434,8 +1446,9 @@ def translate_and_render(
                             hyphenation_min_word_length=config.rendering.hyphenation_min_word_length,
                             badness_exponent=config.rendering.badness_exponent,
                             padding_pixels=padding_pixels,
-                            outline_width=(
-                                osb_outline_width if is_outside_text else 0.0
+                            outline_width=max(
+                                osb_outline_width if is_outside_text else 0.0,
+                                override_outline_width,
                             ),
                             supersampling_factor=config.rendering.supersampling_factor,
                             detach_trailing_ellipsis=config.rendering.detach_trailing_ellipsis,

@@ -48,6 +48,11 @@ def call_gemini_endpoint(
     if not api_key:
         raise ValidationError("API key is required for Google endpoint")
 
+    # ListModels returns ids like "models/gemini-x"; the URL below adds "models/" itself.
+    model_name = (model_name or "").strip()
+    if model_name.startswith("models/"):
+        model_name = model_name[len("models/"):]
+
     # Detect Gemini 3 models - they require v1alpha API for per-part media_resolution
     is_gemini_3 = "gemini-3" in (model_name or "").lower()
     api_version = "v1alpha" if is_gemini_3 else "v1beta"
@@ -154,6 +159,11 @@ def call_gemini_endpoint(
                 continue
             else:
                 error_reason = f"Status {status_code}: {error_text}"
+                if status_code == 404:
+                    error_reason = (
+                        f"Status 404: model '{model_name}' not found on {api_version} "
+                        f"(retired or misspelled? set a current Gemini model name in the extension popup). {error_text}"
+                    )
                 if status_code == 429 and attempt == max_retries:
                     error_reason = (
                         f"Rate limited after {max_retries + 1} attempts: {error_text}"

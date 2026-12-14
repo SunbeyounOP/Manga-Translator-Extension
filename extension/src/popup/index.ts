@@ -1,4 +1,14 @@
-import { DEFAULT_SETTINGS, SOURCE_LANGUAGES, TARGET_LANGUAGES, type AppSettings } from '../shared/types.js';
+import {
+  DEFAULT_SETTINGS,
+  LOCAL_PROVIDER,
+  SOURCE_LANGUAGES,
+  TARGET_LANGUAGES,
+  providerAllowedInMode,
+  type AppSettings,
+  type BackendMode,
+  type HealthResponse,
+  type ServiceStatus,
+} from '../shared/types.js';
 import { UI_LANGUAGES, languageLabel, normalizeUiLanguage, t, type I18nKey, type UiLanguage } from '../shared/i18n.js';
 
 const STORAGE_KEY = 'manga_translator_settings';
@@ -19,6 +29,8 @@ const backendInput = qs<HTMLInputElement>('f-backend');
 const sourceSelect = qs<HTMLSelectElement>('f-source');
 const targetSelect = qs<HTMLSelectElement>('f-target');
 const outsideTextToggle = qs<HTMLInputElement>('f-outside-text');
+const textColorInput = qs<HTMLInputElement>('f-text-color');
+const textColorAuto = qs<HTMLInputElement>('f-text-color-auto');
 const scanBtn = qs<HTMLButtonElement>('btn-scan');
 const autoBtn = qs<HTMLButtonElement>('btn-auto');
 const saveBtn = qs<HTMLButtonElement>('btn-save');
@@ -41,6 +53,8 @@ const tempVal = qs<HTMLSpanElement>('val-temp');
 const topPVal = qs<HTMLSpanElement>('val-topp');
 const topKVal = qs<HTMLSpanElement>('val-topk');
 const contextToggle = qs<HTMLInputElement>('f-context');
+const reasoningSelect = qs<HTMLSelectElement>('f-reasoning');
+const fallbackInputs = [qs<HTMLInputElement>('f-fallback-1'), qs<HTMLInputElement>('f-fallback-2')];
 const instructionsInput = qs<HTMLTextAreaElement>('f-instructions');
 const saveLlmBtn = qs<HTMLButtonElement>('btn-save-llm');
 const uiLanguageSelect = qs<HTMLSelectElement>('f-ui-language');
@@ -48,10 +62,16 @@ const uiLanguageSelect = qs<HTMLSelectElement>('f-ui-language');
 const healthBadge = qs<HTMLSpanElement>('health-badge');
 const statusEl = qs<HTMLDivElement>('popup-status');
 const urlDisplay = qs<HTMLDivElement>('backend-url-display');
+const localInfo = qs<HTMLDivElement>('local-info');
+const localModelName = qs<HTMLElement>('local-model-name');
+const serviceStatusList = qs<HTMLDListElement>('service-status');
+const refreshStatusBtn = qs<HTMLButtonElement>('btn-refresh-status');
 
 let settings: AppSettings = normalizeSettings();
 let uiLanguage: UiLanguage = 'en';
 let healthState: HealthState = 'checking';
+let backendMode: BackendMode | undefined;
+let lastServiceStatus: ServiceStatus | null | 'unavailable' | 'old' = null;
 let isBound = false;
 
 function normalizeSettings(raw?: StoredSettings): AppSettings {
@@ -105,6 +125,8 @@ function applyI18n(): void {
   });
   setHealthState(healthState);
   setAutoButtonState(autoBtn.classList.contains('active'));
+  updateProviderUi();
+  renderServiceStatus();
 }
 
 function setHealthState(state: HealthState): void {
@@ -115,7 +137,130 @@ function setHealthState(state: HealthState): void {
     state === 'error' ? 'healthError' :
     state === 'offline' ? 'healthOffline' :
     'healthChecking';
-  healthBadge.textContent = t(uiLanguage, key);
+  const modeKey: I18nKey | null =
+    backendMode === 'api' ? 'modeApi' :
+    backendMode === 'local' ? 'modeLocal' :
+    backendMode === 'both' ? 'modeBoth' :
+    null;
+  healthBadge.textContent = state === 'ok' && modeKey
+    ? `${t(uiLanguage, key)} · ${t(uiLanguage, modeKey)}`
+    : t(uiLanguage, key);
+}
+
+/** Show only the fields the selected provider uses, and warn on a backend-mode mismatch. */
+function updateProviderUi(): void {
+  const provider = llmProviderSelect.value;
+  const isLocal = provider === LOCAL_PROVIDER;
+  document.querySelectorAll<HTMLElement>('[data-api-only]').forEach((el) => { el.hidden = isLocal; });
+  localInfo.hidden = !isLocal;
+
+  const mismatch = healthState === 'ok' && !providerAllowedInMode(provider, backendMode);
+  const warning = isLocal ? t(uiLanguage, 'warnLocalNeedsMode') : t(uiLanguage, 'warnApiNeedsMode');
+  document.querySelectorAll<HTMLElement>('[data-mode-warning]').forEach((el) => {
+    el.hidden = !mismatch;
+    el.textContent = mismatch ? warning : '';
+  });
+}
+
+function formatDuration(seconds: number): string {
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = Math.floor(seconds % 60);
+  return h > 0 ? `${h}h ${m}m` : m > 0 ? `${m}m ${s}s` : `${s}s`;
+}
+
+function formatAgo(epochSeconds: number | null): string {
+  if (!epochSeconds) return '';
+  return ` (${formatDuration(Math.max(0, Date.now() / 1000 - epochSeconds))})`;
+}
+
+function renderServiceStatus(): void {
+  const rows: Array<[string, string, '' | 'ok' | 'err' | 'warn']> = [];
+  const status = lastServiceStatus;
+  if (status === 'unavailable') {
+    rows.push(['Backend', t(uiLanguage, 'statusBackendDown'), 'err']);
+  } else if (status === 'old') {
+    rows.push(['Backend', t(uiLanguage, 'statusOldBackend'), 'warn']);
+  } else if (status) {
+    const modeKey: I18nKey = status.mode === 'local' ? 'modeLocal' : status.mode === 'both' ? 'modeBoth' : 'modeApi';
+    rows.push(['Backend', `${t(uiLanguage, 'valRunning')} · v${status.version}`, 'ok']);
+    rows.push([t(uiLanguage, 'statusMode'), t(uiLanguage, modeKey), '']);
+    rows.push([t(uiLanguage, 'statusDevice'), status.device.toUpperCase(), '']);
+    rows.push([t(uiLanguage, 'statusUptime'), formatDuration(status.uptime_seconds), '']);
+    if (status.ollama) {
+      const o = status.ollama;
+      rows.push([
+        t(uiLanguage, 'statusOllama'),
+        o.reachable ? `${t(uiLanguage, 'valRunning')}${o.version ? ` · v${o.version}` : ''}` : t(uiLanguage, 'valNotReachable'),
+        o.reachable ? 'ok' : 'err',
+      ]);
+      const modelState = !o.reachable ? '' :
+        o.model_loaded ? t(uiLanguage, 'valModelLoaded') :
+        o.model_installed ? t(uiLanguage, 'valModelIdle') :
+        t(uiLanguage, 'valModelMissing', { model: o.model });
+      rows.push([
+        t(uiLanguage, 'statusModel'),
+        `${o.model}${modelState ? ` — ${modelState}` : ''}`,
+        !o.reachable ? '' : o.model_installed ? 'ok' : 'err',
+      ]);
+    }
+    rows.push([
+      t(uiLanguage, 'statusLoadedModels'),
+      status.loaded_models.length ? status.loaded_models.join(', ') : t(uiLanguage, 'valNone'),
+      '',
+    ]);
+    const r = status.requests;
+    rows.push([
+      t(uiLanguage, 'statusRequests'),
+      t(uiLanguage, 'valRequests', { inFlight: r.in_flight, done: r.completed, failed: r.failed }),
+      '',
+    ]);
+    if (r.last_page_seconds !== null) {
+      rows.push([
+        t(uiLanguage, 'statusLastPage'),
+        `${r.last_page_seconds.toFixed(1)}s · ${r.last_page_provider ?? ''}${formatAgo(r.last_page_at)}`,
+        '',
+      ]);
+    }
+    if (r.last_error) {
+      rows.push([t(uiLanguage, 'statusLastError'), `${r.last_error}${formatAgo(r.last_error_at)}`, 'err']);
+    }
+  }
+
+  serviceStatusList.replaceChildren();
+  for (const [label, value, cls] of rows) {
+    const dt = document.createElement('dt');
+    dt.textContent = label;
+    const dd = document.createElement('dd');
+    dd.textContent = value;
+    if (cls) dd.className = cls;
+    serviceStatusList.append(dt, dd);
+  }
+}
+
+async function refreshServiceStatus(): Promise<void> {
+  const base = (backendInput.value.trim() || settings.backendUrl).replace(/\/$/, '');
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    const response = await fetch(`${base}/status`, { signal: controller.signal });
+    clearTimeout(timeout);
+    if (response.status === 404) {
+      lastServiceStatus = 'old';
+    } else if (!response.ok) {
+      lastServiceStatus = 'unavailable';
+    } else {
+      const status = (await response.json()) as ServiceStatus;
+      lastServiceStatus = status;
+      backendMode = status.mode;
+      if (status.ollama?.model) localModelName.textContent = status.ollama.model;
+      setHealthState('ok');
+      updateProviderUi();
+    }
+  } catch {
+    lastServiceStatus = 'unavailable';
+  }
+  renderServiceStatus();
 }
 
 function setAutoButtonState(active: boolean): void {
@@ -131,6 +276,7 @@ function initTabs(): void {
       btn.classList.add('active');
       const pane = document.getElementById(`tab-${btn.dataset.tab}`);
       pane?.classList.add('active');
+      if (btn.dataset.tab === 'config') void refreshServiceStatus();
       await autoSave();
     });
   });
@@ -161,6 +307,10 @@ async function loadAndBind(): Promise<void> {
   urlDisplay.textContent = settings.backendUrl.replace(/^https?:\/\//, '');
   renderLanguageSelects();
   outsideTextToggle.checked = settings.config.outsideTextEnabled ?? false;
+  const textColor = settings.config.textColor ?? '#ffffff';
+  textColorAuto.checked = textColor === 'auto';
+  if (/^#[0-9a-f]{6}$/i.test(textColor)) textColorInput.value = textColor;
+  textColorInput.disabled = textColorAuto.checked;
 
   llmProviderSelect.value = settings.config.provider;
   baseUrlInput.value = settings.config.baseUrl ?? '';
@@ -173,10 +323,14 @@ async function loadAndBind(): Promise<void> {
   topPVal.textContent = Number(settings.config.topP).toFixed(2);
   topKVal.textContent = String(settings.config.topK);
   contextToggle.checked = settings.config.sendFullPageContext;
+  reasoningSelect.value = settings.config.reasoningEffort === 'default' ? 'default' : 'fast';
+  fallbackInputs.forEach((input, i) => { input.value = settings.config.fallbackModels?.[i] ?? ''; });
   instructionsInput.value = settings.config.specialInstructions ?? '';
 
   bind();
+  updateProviderUi();
   await checkHealth(settings.backendUrl);
+  void refreshServiceStatus();
 }
 
 function bind(): void {
@@ -187,7 +341,8 @@ function bind(): void {
   saveConfigBtn.addEventListener('click', async () => { await saveAndReport('statusSettingsSaved'); });
   saveLlmBtn.addEventListener('click', async () => { await saveAndReport('statusLlmSettingsSaved'); });
 
-  for (const el of [backendInput, sourceSelect, targetSelect, outsideTextToggle]) {
+  textColorAuto.addEventListener('change', () => { textColorInput.disabled = textColorAuto.checked; });
+  for (const el of [backendInput, sourceSelect, targetSelect, outsideTextToggle, textColorInput, textColorAuto]) {
     el.addEventListener('change', () => { void autoSave(); });
   }
 
@@ -208,11 +363,15 @@ function bind(): void {
     await fetchAndShowModels(baseUrl, llmApiKeyInput.value.trim());
   });
 
-  llmProviderSelect.addEventListener('change', () => { void autoSave(); });
-  for (const el of [baseUrlInput, modelInput, llmApiKeyInput, instructionsInput]) {
+  llmProviderSelect.addEventListener('change', () => {
+    updateProviderUi();
+    void autoSave();
+  });
+  refreshStatusBtn.addEventListener('click', () => { void refreshServiceStatus(); });
+  for (const el of [baseUrlInput, modelInput, llmApiKeyInput, instructionsInput, ...fallbackInputs]) {
     el.addEventListener('change', () => { void autoSave(); });
   }
-  for (const el of [tempSlider, topPSlider, topKSlider, contextToggle]) {
+  for (const el of [tempSlider, topPSlider, topKSlider, contextToggle, reasoningSelect]) {
     el.addEventListener('change', () => { void autoSave(); });
   }
 
@@ -422,6 +581,9 @@ function collectAllSettings(): AppSettings {
       topP: parseFloat(topPSlider.value),
       topK: parseInt(topKSlider.value, 10),
       sendFullPageContext: contextToggle.checked,
+      reasoningEffort: reasoningSelect.value,
+      fallbackModels: fallbackInputs.map((input) => input.value.trim()).filter(Boolean),
+      textColor: textColorAuto.checked ? 'auto' : textColorInput.value,
       outsideTextEnabled: outsideTextToggle.checked,
       specialInstructions: instructionsInput.value.trim() || undefined,
     },
@@ -452,10 +614,18 @@ async function checkHealth(backendUrl: string): Promise<void> {
       signal: controller.signal,
     });
     clearTimeout(timeout);
+    if (response.ok) {
+      const health = (await response.json().catch(() => ({}))) as Partial<HealthResponse>;
+      backendMode = health.mode;
+    } else {
+      backendMode = undefined;
+    }
     setHealthState(response.ok ? 'ok' : 'error');
   } catch {
+    backendMode = undefined;
     setHealthState('offline');
   }
+  updateProviderUi();
 }
 
 async function ensureContentScript(tabId: number): Promise<boolean> {

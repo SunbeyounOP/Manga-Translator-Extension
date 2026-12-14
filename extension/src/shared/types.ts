@@ -16,6 +16,8 @@ export interface TranslateConfig {
   translationMode: 'one-step' | 'two-step';
   ocrMethod: 'LLM' | 'manga-ocr' | 'paddleocr-vl';
   reasoningEffort?: string;
+  fallbackModels?: string[]; // up to 2, same provider/API key as modelName
+  textColor?: string;        // '#rrggbb' or 'auto'
   specialInstructions?: string;
   fontDir?: string;
   maxFontSize: number;
@@ -64,6 +66,48 @@ export interface HealthResponse {
   gpu_available: boolean;
   device: string;
   cuda_available: boolean;
+  mode?: BackendMode; // missing on backends older than the Local provider
+}
+
+/** How the backend was started (./start-backend.sh --mode ...). */
+export type BackendMode = 'api' | 'local' | 'both';
+
+/** Runs OCR + an Ollama translation model on the user's machine (backend mode local/both). */
+export const LOCAL_PROVIDER = 'Local';
+
+/** Whether a backend started in `mode` can serve `provider`. Unknown mode: assume yes. */
+export function providerAllowedInMode(provider: string, mode: BackendMode | undefined): boolean {
+  if (!mode || mode === 'both') return true;
+  return mode === 'local' ? provider === LOCAL_PROVIDER : provider !== LOCAL_PROVIDER;
+}
+
+export interface ServiceStatus {
+  status: string;
+  version: string;
+  mode: BackendMode;
+  device: string;
+  uptime_seconds: number;
+  providers: string[];
+  loaded_models: string[];
+  requests: {
+    in_flight: number;
+    completed: number;
+    failed: number;
+    last_page_seconds: number | null;
+    last_page_provider: string | null;
+    last_page_at: number | null;
+    last_error: string | null;
+    last_error_at: number | null;
+  };
+  ollama: null | {
+    url: string;
+    model: string;
+    reachable: boolean;
+    version: string | null;
+    model_installed: boolean;
+    model_loaded: boolean;
+    error?: string;
+  };
 }
 
 export interface TranslateRequest {
@@ -81,6 +125,8 @@ export interface TranslateRequest {
   translation_mode: 'one-step' | 'two-step';
   ocr_method: 'LLM' | 'manga-ocr' | 'paddleocr-vl';
   reasoning_effort?: string;
+  fallback_models?: string[];
+  text_color?: string;
   special_instructions?: string;
   font_dir?: string;
   max_font_size: number;
@@ -127,6 +173,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
     topK: 1,
     translationMode: 'one-step',
     ocrMethod: 'LLM',
+    reasoningEffort: 'fast',
+    fallbackModels: [],
+    textColor: '#ffffff',
     maxFontSize: 16,
     minFontSize: 8,
     supersamplingFactor: 4,
@@ -150,10 +199,10 @@ export const LANGUAGES = [
   'Ukrainian', 'Urdu', 'Uzbek', 'Vietnamese', 'Welsh',
 ] as const;
 
-export const SOURCE_LANGUAGES = ['Japanese', 'Korean', 'English', 'Vietnamese'] as const;
+export const SOURCE_LANGUAGES = ['Auto', 'Japanese', 'Korean', 'Chinese', 'English', 'Vietnamese'] as const;
 export const TARGET_LANGUAGES = ['Japanese', 'Korean', 'English', 'Vietnamese'] as const;
 
 export const PROVIDERS = [
   'Google', 'OpenAI', 'Anthropic', 'xAI', 'DeepSeek',
-  'Z.ai', 'Moonshot AI', 'OpenRouter', 'OpenAI-Compatible',
+  'Z.ai', 'Moonshot AI', 'OpenRouter', 'OpenAI-Compatible', LOCAL_PROVIDER,
 ] as const;

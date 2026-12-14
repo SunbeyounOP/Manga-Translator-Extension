@@ -1,4 +1,5 @@
 import os
+import re
 from typing import List, Optional, Tuple
 
 import cv2
@@ -814,6 +815,33 @@ def _get_paddle_ocr_vl_size(processor, max_pixels: int) -> dict:
     }
 
 
+PADDLE_OCR_VL_MAX_NEW_TOKENS = 256
+PADDLE_OCR_VL_MAX_SECONDS = 15.0
+_REPEATED_UNIT = re.compile(r"(.{2,40}?)(?:\s*\1){2,}", re.DOTALL)
+
+
+def _collapse_repetition(text: str) -> str:
+    """Keep one copy of a phrase repeated 3+ times in a row (an OCR generation loop)."""
+    return _REPEATED_UNIT.sub(r"\1", text).strip()
+
+
+def _apply_paddle_ocr_vl_size(processor, min_pixels: int, max_pixels: int) -> None:
+    """Set the pixel bounds PaddleOCR-VL resizes images into (no-op if already set)."""
+    image_processor = processor.image_processor
+    current = getattr(image_processor, "size", None)
+    if (
+        current is not None
+        and getattr(current, "shortest_edge", None) == min_pixels
+        and getattr(current, "longest_edge", None) == max_pixels
+    ):
+        return
+    wanted = {"shortest_edge": min_pixels, "longest_edge": max_pixels}
+    try:
+        image_processor.size = current.__class__(**wanted)
+    except Exception:
+        image_processor.size = wanted
+
+
 def extract_text_with_paddle_ocr_vl(
     images: List[Image.Image], verbose: bool = False
 ) -> List[str]:
@@ -833,8 +861,17 @@ def extract_text_with_paddle_ocr_vl(
         model_manager = get_model_manager()
         processor, model = model_manager.get_paddle_ocr_vl(verbose=verbose)
 
-        max_pixels = 1280 * 28 * 28
-        image_size = _get_paddle_ocr_vl_size(processor, max_pixels)
+        # Bubble crops are small; the processor's default minimum (~113k px)
+        # upscales them a lot. 64*28*28 is ~40% faster on Apple GPUs and read
+        # the same text in testing (and read vertical Chinese better).
+        # The size must be set on the image processor itself: passing it as
+        # images_kwargs to apply_chat_template is silently ignored.
+        # The upper bound matters for large outside-bubble regions: at
+        # 1280*28*28 one crop becomes ~1300 vision tokens and every generated
+        # token gets slow. Large regions have large text, so 512*28*28 reads them.
+        _apply_paddle_ocr_vl_size(
+            processor, min_pixels=64 * 28 * 28, max_pixels=512 * 28 * 28
+        )
 
         extracted_texts = []
         for i, img in enumerate(images):
@@ -867,15 +904,31 @@ def extract_text_with_paddle_ocr_vl(
                     tokenize=True,
                     return_dict=True,
                     return_tensors="pt",
-                    images_kwargs={
-                        "size": image_size,
-                    },
                 ).to(model.device)
 
-                outputs = model.generate(**inputs, max_new_tokens=1024)
+                # A bubble holds at most a few dozen characters. On some crops
+                # (SFX, textures) the model loops on the same phrase; without
+                # these limits one crop held the GPU lock for minutes and
+                # stalled every other page.
+                outputs = model.generate(
+                    **inputs,
+                    max_new_tokens=PADDLE_OCR_VL_MAX_NEW_TOKENS,
+                    max_time=PADDLE_OCR_VL_MAX_SECONDS,
+                )
 
-                text = processor.decode(outputs[0][inputs["input_ids"].shape[-1] : -1])
-                extracted_texts.append(text.strip() if text else "")
+                new_tokens = outputs[0][inputs["input_ids"].shape[-1] :]
+                text = processor.decode(new_tokens, skip_special_tokens=True).strip()
+                if len(new_tokens) >= PADDLE_OCR_VL_MAX_NEW_TOKENS or not new_tokens.numel() or (
+                    new_tokens[-1].item() != processor.tokenizer.eos_token_id
+                ):
+                    # Stopped by a limit, not by the model: likely a loop.
+                    log_message(
+                        f"PaddleOCR-VL-1.5 hit its limit on image {i + 1}; "
+                        "collapsing repeated text",
+                        always_print=True,
+                    )
+                    text = _collapse_repetition(text)
+                extracted_texts.append(text)
 
             except Exception as e:
                 log_message(

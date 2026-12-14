@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Optional, Tuple
 
 import torch
 
@@ -52,6 +52,11 @@ class TranslationConfig:
     openai_compatible_api_key: Optional[str] = ""
     model_name: str = "gemini-3.1-flash-lite-preview"
     provider_models: dict[str, Optional[str]] = field(default_factory=dict)
+    # Same-provider models tried in order when model_name runs out of quota.
+    fallback_models: list[str] = field(default_factory=list)
+    # The reasoning choice as sent by the client ("fast", "default", ...),
+    # kept so it can be re-resolved for each fallback model.
+    requested_reasoning_effort: Optional[str] = None
     temperature: float = float(_DEFAULT_SAMPLING["temperature"])
     top_p: float = float(_DEFAULT_SAMPLING["top_p"])
     top_k: int = int(_DEFAULT_SAMPLING["top_k"])
@@ -114,6 +119,9 @@ class RenderingConfig:
     outline_width: float = 0.0
     supersampling_factor: int = 4
     detach_trailing_ellipsis: bool = True
+    # User-chosen RGB text color for all translated text; None = automatic
+    # (match the original text / contrast with the background).
+    text_color_override: Optional[Tuple[int, int, int]] = None
 
 
 @dataclass

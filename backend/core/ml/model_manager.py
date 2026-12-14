@@ -683,8 +683,15 @@ class ModelManager:
                 model_path_str, token=token, use_fast=True
             )
 
-            # Prefer flash_attention_2 on CUDA, fall back to sdpa on Windows/CPU
-            dtype = self.dtype if self.device.type == "cuda" else None
+            # Prefer flash_attention_2 on CUDA, fall back to sdpa on Windows/CPU.
+            # On Apple GPUs use bfloat16 (the model's native dtype): same speed as
+            # float16 and half the memory of float32 (~1.7 GB instead of ~3.4 GB).
+            if self.device.type == "cuda":
+                dtype = self.dtype
+            elif self.device.type == "mps":
+                dtype = torch.bfloat16
+            else:
+                dtype = None
             for attn_impl in ("flash_attention_2", "sdpa", "eager"):
                 try:
                     model = (

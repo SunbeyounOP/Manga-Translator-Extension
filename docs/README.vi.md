@@ -116,6 +116,8 @@ Expand-Archive .\manga-translator-models-no-flux-v1.0.1.zip -DestinationPath .
 
 ## Bắt Đầu Nhanh
 
+> **macOS / dịch offline:** xem [LOCAL_MODE.vi.md](LOCAL_MODE.vi.md) để chạy backend bằng `./start-backend.sh` với chế độ API, Local (Ollama + Hy-MT3, không cần API key) hoặc cả hai.
+
 1. Tải source hoặc clone repository.
 
 ```powershell

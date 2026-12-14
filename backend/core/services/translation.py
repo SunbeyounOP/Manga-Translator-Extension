@@ -67,7 +67,15 @@ def _build_system_prompt_ocr(
     input_language: Optional[str],
     reading_direction: str,
 ) -> str:
-    lang_label = f"{input_language} " if input_language else ""
+    is_auto = (input_language or "").strip().lower() in ("", "auto", "auto-detect")
+    lang_label = "" if is_auto else f"{input_language} "
+    language_rule = (
+        "- **Language Focus:** First identify the language of the original text "
+        "(e.g., Japanese, Korean, Chinese, English), then transcribe it exactly "
+        "in that original language and script. Never translate or romanize."
+        if is_auto
+        else f"- **Language Focus:** Transcribe only the original {lang_label}text."
+    )
     direction = (
         "right-to-left"
         if (reading_direction or "rtl").lower() == "rtl"
@@ -85,7 +93,7 @@ Your sole purpose is to accurately transcribe the original text from a series of
 - **Reading Context:** The image crops are presented in a {direction} reading order. Do not reorder them.
 - **Transcription Policy:** Preserve all original punctuation, ellipses, and casing. Collapse multi-line text into a single line, separated by a single space.
 - **Ignore Policy:** Ignore all non-text visual elements (borders, tails, watermarks, etc.).
-- **Language Focus:** Transcribe only the original {lang_label}text.
+{language_rule}
 - **Ruby/Furigana Policy:** If small phonetic characters (ruby/furigana) are present, you must ignore them and transcribe only the main, larger base text.
 - **Visual Emphasis Policy:** If the source text is visually emphasized (bold, slanted, etc.), you must mirror that emphasis in your transcription using markdown-style markers: `*italic*` for slanted text, `**bold**` for bold text, `***bold-italic***` for both.
 - **Quotes:** Do not wrap the transcribed text in quotation marks unless they are explicitly present in the image.

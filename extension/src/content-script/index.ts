@@ -13,6 +13,9 @@ const EN_MESSAGES = {
   autoMt: 'Auto MT',
   autoMtDone: 'Auto MT Done',
   stop: 'Stop',
+  dragToMove: 'Drag to move',
+  autoProgressTitle: "{done} of {total} pages you reached are translated",
+  autoFailed: "{count} failed",
   translatedBadgeTitle: 'Translated by MangaTranslator',
   noMangaImagesPage: 'No manga images found on this page.',
   pageAlt: 'Page {page}',
@@ -50,6 +53,9 @@ const CONTENT_MESSAGES: Record<UiLanguage, Record<ContentMessageKey, string>> = 
     autoMt: 'Auto MT',
     autoMtDone: 'Auto MT xong',
     stop: 'Dung',
+    dragToMove: 'Kéo để di chuyển',
+    autoProgressTitle: "Đã dịch {done}/{total} trang bạn đã xem tới",
+    autoFailed: "{count} lỗi",
     translatedBadgeTitle: 'Da dich bang MangaTranslator',
     noMangaImagesPage: 'Khong tim thay anh manga tren trang nay.',
     pageAlt: 'Trang {page}',
@@ -82,6 +88,9 @@ const CONTENT_MESSAGES: Record<UiLanguage, Record<ContentMessageKey, string>> = 
     autoMt: '自动 MT',
     autoMtDone: '自动 MT 完成',
     stop: '停止',
+    dragToMove: '拖动以移动',
+    autoProgressTitle: "已看过的 {total} 页中已翻译 {done} 页",
+    autoFailed: "{count} 张失败",
     translatedBadgeTitle: '由 MangaTranslator 翻译',
     noMangaImagesPage: '此页面没有找到漫画图片。',
     pageAlt: '第 {page} 页',
@@ -114,6 +123,9 @@ const CONTENT_MESSAGES: Record<UiLanguage, Record<ContentMessageKey, string>> = 
     autoMt: 'Auto MT',
     autoMtDone: 'Auto MT 完了',
     stop: '停止',
+    dragToMove: 'ドラッグで移動',
+    autoProgressTitle: "表示した {total} ページ中 {done} ページを翻訳済み",
+    autoFailed: "失敗 {count}",
     translatedBadgeTitle: 'MangaTranslator で翻訳済み',
     noMangaImagesPage: 'このページに漫画画像が見つかりません。',
     pageAlt: 'ページ {page}',
@@ -146,6 +158,9 @@ const CONTENT_MESSAGES: Record<UiLanguage, Record<ContentMessageKey, string>> = 
     autoMt: 'Auto MT',
     autoMtDone: 'Auto MT 완료',
     stop: '중지',
+    dragToMove: '드래그하여 이동',
+    autoProgressTitle: "본 페이지 {total}장 중 {done}장 번역됨",
+    autoFailed: "실패 {count}",
     translatedBadgeTitle: 'MangaTranslator로 번역됨',
     noMangaImagesPage: '이 페이지에서 만화 이미지를 찾지 못했습니다.',
     pageAlt: '페이지 {page}',
@@ -254,11 +269,14 @@ let autoTranslateRemoveUiTimer: number | undefined;
 let autoTranslateQueue: Array<{ img: HTMLImageElement; url: string }> = [];
 let autoTranslateQueuedUrls = new Set<string>();
 let autoTranslateInFlightUrls = new Set<string>();
+// Manga pages the reader has actually reached since auto-translate started
+// (the counter's total). Prefetched pages count only once scrolled to.
+let autoTranslateSeenUrls = new Set<string>();
 let autoTranslateProcessing = false;
 let autoTranslateConcurrent = 0;
 let scannerPausedAutoTranslate = false;
 let translatedOverlayCounter = 0;
-const AUTO_MAX_CONCURRENT = 1;
+const AUTO_MAX_CONCURRENT = 2;
 const AUTO_VIEWPORT_MARGIN_PX = 250;
 const AUTO_PREFETCH_PAGES = 3;
 const AUTO_SCAN_LIMIT = 250;
@@ -274,6 +292,7 @@ async function startAutoTranslate(): Promise<void> {
   if (autoTranslateActive) return;
   await refreshUiLanguage();
   autoTranslateActive = true;
+  autoTranslateSeenUrls = new Set();
   if (autoTranslateRemoveUiTimer !== undefined) {
     clearTimeout(autoTranslateRemoveUiTimer);
     autoTranslateRemoveUiTimer = undefined;
@@ -324,10 +343,23 @@ async function startAutoTranslate(): Promise<void> {
   });
 
   window.addEventListener('scroll', scheduleAutoTranslateScan, { passive: true });
+  window.addEventListener('scroll', scheduleAutoTranslateCounterUpdate, { passive: true });
   window.addEventListener('resize', scheduleAutoTranslateScan, { passive: true });
   autoTranslatePeriodicTimer = window.setInterval(scheduleAutoTranslateScan, 4000);
 
   updateAutoTranslateIndicator('active');
+  updateAutoTranslateCounter();
+}
+
+let autoTranslateCounterTimer: number | undefined;
+
+/** Sample which pages are on screen while scrolling (at most every 150 ms). */
+function scheduleAutoTranslateCounterUpdate(): void {
+  if (!autoTranslateActive || autoTranslateCounterTimer !== undefined) return;
+  autoTranslateCounterTimer = window.setTimeout(() => {
+    autoTranslateCounterTimer = undefined;
+    updateAutoTranslateCounter();
+  }, 150);
 }
 
 function scheduleAutoTranslateScan(): void {
@@ -337,6 +369,7 @@ function scheduleAutoTranslateScan(): void {
     autoTranslateScanTimer = undefined;
     scanAutoTranslateImages(document);
     void processAutoTranslateQueue();
+    updateAutoTranslateCounter();
   }, 350);
 }
 
@@ -485,6 +518,7 @@ function stopAutoTranslate(preserveScannerResume = false): void {
     autoTranslatePeriodicTimer = undefined;
   }
   window.removeEventListener('scroll', scheduleAutoTranslateScan);
+  window.removeEventListener('scroll', scheduleAutoTranslateCounterUpdate);
   window.removeEventListener('resize', scheduleAutoTranslateScan);
   updateAutoTranslateIndicator('stopped');
   if (autoTranslateRemoveUiTimer !== undefined) clearTimeout(autoTranslateRemoveUiTimer);
@@ -546,6 +580,7 @@ async function processAutoTranslateQueue(): Promise<void> {
     autoTranslateConcurrent++;
     void translateAndApply(item.img, item.url).finally(() => {
       autoTranslateInFlightUrls.delete(item.url);
+      updateAutoTranslateCounter();
       autoTranslateConcurrent--;
       autoTranslateProcessing = false;
       void processAutoTranslateQueue();
@@ -881,14 +916,17 @@ function injectAutoTranslateUI(): void {
   autoTranslateRoot = document.createElement('div');
   autoTranslateRoot.id = 'mt-auto-root';
   autoTranslateRoot.innerHTML = `
-    <div class="mt-auto-indicator">
+    <div class="mt-auto-indicator" title="${tr('dragToMove')}">
+      <span class="mt-auto-grip" aria-hidden="true">⋮⋮</span>
       <div class="mt-auto-dot"></div>
       <span class="mt-auto-label">${tr('autoMt')}</span>
-      <span class="mt-auto-count" id="mt-auto-count">0</span>
+      <span class="mt-auto-count" id="mt-auto-count">0/0</span>
+      <span class="mt-auto-failed" id="mt-auto-failed" hidden></span>
       <button class="mt-auto-stop" id="mt-auto-stop">${tr('stop')}</button>
     </div>
   `;
   document.body.appendChild(autoTranslateRoot);
+  makeAutoIndicatorDraggable(autoTranslateRoot);
 
   const stopBtn = document.getElementById('mt-auto-stop');
   stopBtn?.addEventListener('click', (event) => {
@@ -911,7 +949,10 @@ function injectAutoTranslateUI(): void {
       border-radius: 99px; padding: 8px 14px;
       box-shadow: 0 4px 20px rgba(0,0,0,0.5);
       color: #dde6f5; font-size: 12px; font-weight: 700;
+      cursor: grab; user-select: none; -webkit-user-select: none; touch-action: none;
     }
+    .mt-auto-indicator.dragging { cursor: grabbing; box-shadow: 0 8px 28px rgba(0,0,0,0.6); }
+    .mt-auto-grip { color: #4a5e80; font-size: 11px; letter-spacing: -2px; margin-right: -2px; }
     .mt-auto-dot {
       width: 8px; height: 8px; border-radius: 50%;
       background: #22c55e; animation: mt-pulse 1.5s ease-in-out infinite;
@@ -923,7 +964,9 @@ function injectAutoTranslateUI(): void {
       50% { opacity: 0.5; transform: scale(0.8); }
     }
     .mt-auto-label { color: #60a5fa; }
-    .mt-auto-count { color: #4ade80; min-width: 24px; }
+    .mt-auto-count { color: #4ade80; min-width: 24px; font-variant-numeric: tabular-nums; }
+    .mt-auto-failed { color: #f87171; font-size: 11px; }
+    .mt-auto-failed[hidden] { display: none; }
     .mt-auto-stop {
       background: rgba(220,38,38,0.15); color: #f87171;
       border: 1px solid rgba(220,38,38,0.3);
@@ -949,7 +992,81 @@ function injectAutoTranslateUI(): void {
   document.head.appendChild(style);
 }
 
+const AUTO_UI_POSITION_KEY = 'mt_auto_ui_position';
+let autoUiResizeHandler: (() => void) | null = null;
+
+/** Move the indicator to (left, top), kept fully inside the viewport. */
+function placeAutoIndicator(root: HTMLElement, left: number, top: number): void {
+  const rect = root.getBoundingClientRect();
+  const maxLeft = Math.max(0, window.innerWidth - rect.width);
+  const maxTop = Math.max(0, window.innerHeight - rect.height);
+  root.style.left = `${Math.min(Math.max(0, left), maxLeft)}px`;
+  root.style.top = `${Math.min(Math.max(0, top), maxTop)}px`;
+  root.style.right = 'auto';
+  root.style.bottom = 'auto';
+}
+
+function makeAutoIndicatorDraggable(root: HTMLElement): void {
+  const handle = root.querySelector<HTMLElement>('.mt-auto-indicator');
+  if (!handle) return;
+
+  // Restore the last position the user dragged it to (shared across sites).
+  chrome.storage.local.get(AUTO_UI_POSITION_KEY).then((result) => {
+    const pos = result[AUTO_UI_POSITION_KEY] as { left?: number; top?: number } | undefined;
+    if (autoTranslateRoot === root && typeof pos?.left === 'number' && typeof pos?.top === 'number') {
+      placeAutoIndicator(root, pos.left, pos.top);
+    }
+  }).catch(() => { /* keep default corner */ });
+
+  let pointerId: number | null = null;
+  let startX = 0, startY = 0, originLeft = 0, originTop = 0, moved = false;
+
+  handle.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0 || (event.target as Element).closest('.mt-auto-stop')) return;
+    const rect = root.getBoundingClientRect();
+    pointerId = event.pointerId;
+    startX = event.clientX; startY = event.clientY;
+    originLeft = rect.left; originTop = rect.top;
+    moved = false;
+    handle.setPointerCapture(event.pointerId);
+    handle.classList.add('dragging');
+    event.preventDefault();
+  });
+
+  handle.addEventListener('pointermove', (event) => {
+    if (event.pointerId !== pointerId) return;
+    const dx = event.clientX - startX, dy = event.clientY - startY;
+    if (!moved && Math.abs(dx) + Math.abs(dy) < 3) return;
+    moved = true;
+    placeAutoIndicator(root, originLeft + dx, originTop + dy);
+  });
+
+  const endDrag = (event: PointerEvent) => {
+    if (event.pointerId !== pointerId) return;
+    pointerId = null;
+    handle.classList.remove('dragging');
+    if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId);
+    if (!moved) return;
+    const rect = root.getBoundingClientRect();
+    void chrome.storage.local.set({ [AUTO_UI_POSITION_KEY]: { left: rect.left, top: rect.top } }).catch(() => {});
+  };
+  handle.addEventListener('pointerup', endDrag);
+  handle.addEventListener('pointercancel', endDrag);
+
+  // Keep it on screen when the window shrinks.
+  autoUiResizeHandler = () => {
+    if (!root.style.left) return;
+    const rect = root.getBoundingClientRect();
+    placeAutoIndicator(root, rect.left, rect.top);
+  };
+  window.addEventListener('resize', autoUiResizeHandler, { passive: true });
+}
+
 function removeAutoTranslateUI(): void {
+  if (autoUiResizeHandler) {
+    window.removeEventListener('resize', autoUiResizeHandler);
+    autoUiResizeHandler = null;
+  }
   autoTranslateRoot?.remove();
   autoTranslateRoot = null;
   document.getElementById('mt-auto-style')?.remove();
@@ -965,9 +1082,52 @@ function updateAutoTranslateIndicator(state: 'active' | 'stopped'): void {
   if (label) label.textContent = state === 'stopped' ? tr('autoMtDone') : tr('autoMt');
 }
 
+/** True when the image is clearly on screen: half of it, or a quarter of the viewport. */
+function isReadingImage(img: HTMLImageElement): boolean {
+  const rect = img.getBoundingClientRect();
+  if (rect.width === 0 || rect.height === 0) return false;
+  const viewportH = window.innerHeight || document.documentElement.clientHeight;
+  const viewportW = window.innerWidth || document.documentElement.clientWidth;
+  if (rect.right <= 0 || rect.left >= viewportW) return false;
+  const visibleH = Math.min(rect.bottom, viewportH) - Math.max(rect.top, 0);
+  return visibleH > 0 && visibleH >= Math.min(rect.height * 0.5, viewportH * 0.25);
+}
+
+/** Add the manga pages currently on screen to the pages the reader has reached. */
+function recordSeenAutoTranslatePages(): void {
+  for (const img of document.querySelectorAll<HTMLImageElement>('img')) {
+    if (img.classList.contains('mt-page-overlay') || !isReadingImage(img)) continue;
+    const url = resolveMangaUrl(img);
+    if (url) autoTranslateSeenUrls.add(url);
+  }
+}
+
+/**
+ * Progress over the pages reached since auto-translate started: how many are
+ * translated (and drawn), and how many gave up after retries. Starts at 0/0.
+ */
+function getAutoTranslatePageProgress(): { done: number; total: number; failed: number } {
+  if (autoTranslateActive) recordSeenAutoTranslatePages();
+  let done = 0;
+  let failed = 0;
+  for (const url of autoTranslateSeenUrls) {
+    if (translatedCache.has(url)) done++;
+    else if ((AUTO_RETRY_MAP.get(url) ?? 0) >= AUTO_RETRY_MAX) failed++;
+  }
+  return { done, total: autoTranslateSeenUrls.size, failed };
+}
+
 function updateAutoTranslateCounter(): void {
   const countEl = document.getElementById('mt-auto-count');
-  if (countEl) countEl.textContent = String(translatedCache.size);
+  if (!countEl) return;
+  const { done, total, failed } = getAutoTranslatePageProgress();
+  countEl.textContent = `${done}/${total}`;
+  countEl.title = tr('autoProgressTitle', { done, total });
+  const failedEl = document.getElementById('mt-auto-failed');
+  if (failedEl) {
+    failedEl.hidden = failed === 0;
+    failedEl.textContent = failed > 0 ? `· ${tr('autoFailed', { count: failed })}` : '';
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1378,6 +1538,9 @@ function buildTranslateRequest(image: string, settings: AppSettings): TranslateR
     top_k: settings.config.topK,
     translation_mode: settings.config.translationMode,
     ocr_method: settings.config.ocrMethod,
+    reasoning_effort: settings.config.reasoningEffort ?? 'fast',
+    fallback_models: settings.config.fallbackModels ?? [],
+    text_color: settings.config.textColor ?? '#ffffff',
     max_font_size: settings.config.maxFontSize,
     min_font_size: settings.config.minFontSize,
     supersampling_factor: settings.config.supersamplingFactor,
@@ -1576,6 +1739,9 @@ function getDefaultSettings(): AppSettings {
       topK: 1,
       translationMode: 'one-step',
       ocrMethod: 'LLM',
+      reasoningEffort: 'fast',
+      fallbackModels: [],
+      textColor: '#ffffff',
       maxFontSize: 16,
       minFontSize: 8,
       supersamplingFactor: 4,

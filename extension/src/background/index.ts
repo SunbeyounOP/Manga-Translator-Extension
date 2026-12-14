@@ -55,14 +55,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       const referer = pageUrl ? pageUrl.split('/').slice(0, 3).join('/') : '';
       console.log('[BG] FETCH_IMAGE url:', url, 'referer:', referer);
       try {
-        const res = await fetch(url, {
-          headers: {
-            'Accept': 'image/webp,image/apng,image/*,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9',
-            'Referer': referer,
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          },
-        });
+        const res = await fetchImageWithReferer(url, pageUrl);
         console.log('[BG] FETCH_IMAGE response status:', res.status, res.statusText);
         if (!res.ok) {
           console.log('[BG] FETCH_IMAGE failed with', res.status, 'for url:', url);
@@ -226,6 +219,65 @@ async function fetchAndTranslateWithBody(imageUrl: string, pageUrl: string | und
   }
 }
 
+// fetch() silently drops forbidden headers such as Referer and User-Agent, so
+// image CDNs that check hotlinking (e.g. mangafire's mfcdn) answer 403. A
+// session DNR rule sets the page's Referer on the extension's own requests to
+// the image host and strips the chrome-extension:// Origin.
+const REFERER_RULE_ID_BASE = 7000;
+const REFERER_RULE_ID_SPAN = 1000;
+
+function refererRuleId(host: string): number {
+  let hash = 0;
+  for (let i = 0; i < host.length; i++) hash = ((hash << 5) - hash + host.charCodeAt(i)) | 0;
+  return REFERER_RULE_ID_BASE + (Math.abs(hash) % REFERER_RULE_ID_SPAN);
+}
+
+async function ensureRefererRule(imageUrl: string, pageUrl: string): Promise<void> {
+  let host: string;
+  let pageOrigin: string;
+  try {
+    host = new URL(imageUrl).hostname;
+    pageOrigin = new URL(pageUrl).origin;
+  } catch {
+    return;
+  }
+  if (!/^https?:/.test(pageOrigin)) return;
+
+  const id = refererRuleId(host);
+  const dnr = chrome.declarativeNetRequest;
+  try {
+    await dnr.updateSessionRules({
+      removeRuleIds: [id],
+      addRules: [{
+        id,
+        priority: 1,
+        action: {
+          type: dnr.RuleActionType.MODIFY_HEADERS,
+          requestHeaders: [
+            { header: 'Referer', operation: dnr.HeaderOperation.SET, value: `${pageOrigin}/` },
+            { header: 'Origin', operation: dnr.HeaderOperation.REMOVE },
+          ],
+        },
+        condition: {
+          requestDomains: [host],
+          initiatorDomains: [chrome.runtime.id],
+          resourceTypes: [dnr.ResourceType.XMLHTTPREQUEST, dnr.ResourceType.OTHER],
+        },
+      }],
+    });
+  } catch (err) {
+    console.log('[BG] referer rule failed:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function fetchImageWithReferer(imageUrl: string, pageUrl: string): Promise<Response> {
+  await ensureRefererRule(imageUrl, pageUrl);
+  return fetch(imageUrl, {
+    credentials: 'include',
+    headers: { 'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8' },
+  });
+}
+
 interface TranslateResult {
   translated_image?: string;
   bubbles?: unknown[];
@@ -239,14 +291,7 @@ async function fetchAndTranslate(imageUrl: string, pageUrl: string | undefined):
   // 1. Fetch image
   let base64: string | null = null;
   try {
-    const res = await fetch(imageUrl, {
-      headers: {
-        'Accept': 'image/webp,image/apng,image/*,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.9',
-        'Referer': referer,
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      },
-    });
+    const res = await fetchImageWithReferer(imageUrl, pageUrl ?? '');
     console.log('[BG] fetchAndTranslate image status:', res.status, res.statusText);
     if (!res.ok) return { error: `Image fetch failed: HTTP ${res.status} for ${imageUrl}` };
     const blob = await res.blob();
@@ -280,6 +325,9 @@ async function fetchAndTranslate(imageUrl: string, pageUrl: string | undefined):
     top_k: settings.config.topK,
     translation_mode: settings.config.translationMode,
     ocr_method: settings.config.ocrMethod,
+    reasoning_effort: settings.config.reasoningEffort ?? 'fast',
+    fallback_models: settings.config.fallbackModels ?? [],
+    text_color: settings.config.textColor ?? '#ffffff',
     max_font_size: settings.config.maxFontSize,
     min_font_size: settings.config.minFontSize,
     supersampling_factor: settings.config.supersamplingFactor,
